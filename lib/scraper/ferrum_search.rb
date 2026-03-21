@@ -2,10 +2,14 @@
 
 require "ferrum"
 require "uri"
+require_relative "support/proxy_pool"
+require_relative "support/health_monitor"
+require_relative "support/browser_pool"
 
 module Scraper
-  # Phase 3: Headless Chrome scraper using Ferrum (CDP)
+  # Headless Chrome scraper using Ferrum (CDP).
   # Handles Google bot detection via realistic browser fingerprinting.
+  # Supports proxy rotation and browser pooling for memory management.
   class FerrumSearch
     GOOGLE_SEARCH_URL = "https://www.google.com/search"
 
@@ -16,57 +20,100 @@ module Scraper
     ].freeze
 
     VIEWPORT_SIZES = [
-      { width: 1920, height: 1080 },
-      { width: 1366, height: 768 },
-      { width: 1440, height: 900 },
-      { width: 1536, height: 864 }
+      [ 1920, 1080 ],
+      [ 1366, 768 ],
+      [ 1440, 900 ],
+      [ 1536, 864 ]
     ].freeze
 
     attr_reader :query, :num_results, :lang
 
-    def initialize(query, num_results: 10, lang: "en")
+    def initialize(query, num_results: 10, lang: "en", proxy_pool: nil, browser_pool: nil)
       @query = query
       @num_results = num_results
       @lang = lang
+      @proxy_pool = proxy_pool
+      @browser_pool = browser_pool
     end
 
     def search
-      browser = build_browser
-      navigate_and_search(browser)
-    rescue Ferrum::TimeoutError
-      { error: "Browser timeout — Google may be blocking headless requests", results: [] }
-    rescue Ferrum::StatusError => e
-      { error: "HTTP error: #{e.message}", results: [] }
+      if @browser_pool
+        search_with_pool
+      else
+        search_standalone
+      end
+    end
+
+    private
+
+    def monitor
+      Support::HealthMonitor.instance
+    end
+
+    def search_with_pool
+      @browser_pool.with_browser do |browser|
+        result = navigate_and_search(browser)
+        monitor.record_search(query: query, result_count: result[:result_count], strategy: :ferrum)
+        result
+      end
     rescue StandardError => e
+      monitor.record_search(query: query, result_count: 0, error: e.message, strategy: :ferrum)
+      { error: e.message, results: [] }
+    end
+
+    def search_standalone
+      proxy_url = @proxy_pool&.next
+      browser = build_browser(proxy_url)
+      result = navigate_and_search(browser)
+
+      monitor.record_search(query: query, result_count: result[:result_count], strategy: :ferrum)
+      @proxy_pool&.report_success(proxy_url)
+      result
+    rescue Ferrum::TimeoutError
+      @proxy_pool&.report_failure(proxy_url)
+      error = "Browser timeout — Google may be blocking headless requests"
+      monitor.record_search(query: query, result_count: 0, error: error, strategy: :ferrum)
+      { error: error, results: [] }
+    rescue Ferrum::StatusError => e
+      @proxy_pool&.report_failure(proxy_url)
+      error = "HTTP error: #{e.message}"
+      monitor.record_search(query: query, result_count: 0, error: error, strategy: :ferrum)
+      { error: error, results: [] }
+    rescue StandardError => e
+      @proxy_pool&.report_failure(proxy_url)
+      monitor.record_search(query: query, result_count: 0, error: e.message, strategy: :ferrum)
       { error: e.message, results: [] }
     ensure
       browser&.quit
     end
 
-    private
-
-    def build_browser
+    def build_browser(proxy_url = nil)
       user_agent = USER_AGENTS.sample
       viewport = VIEWPORT_SIZES.sample
 
-      browser = Ferrum::Browser.new(
-        headless: :new,         # use --headless=new for Chrome 109+
+      opts = {
+        headless: :new,
         timeout: 15,
-        window_size: [viewport[:width], viewport[:height]],
+        window_size: viewport,
         browser_options: {
           "no-sandbox" => nil,
           "disable-gpu" => nil,
           "disable-dev-shm-usage" => nil,
           "disable-blink-features" => "AutomationControlled"
         }
-      )
+      }
+
+      if proxy_url
+        opts[:browser_options]["proxy-server"] = proxy_url
+      end
+
+      browser = Ferrum::Browser.new(**opts)
 
       # Override navigator.webdriver to avoid detection
       browser.command("Page.addScriptToEvaluateOnNewDocument", source: <<~JS)
         Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
         Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
         Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-        // Override Chrome detection signals
         window.chrome = { runtime: {} };
       JS
 
@@ -97,24 +144,62 @@ module Scraper
     def parse_results(browser)
       results = browser.evaluate(<<~JS)
         (() => {
-          const results = [];
-          document.querySelectorAll('div.g').forEach(el => {
-            const titleEl = el.querySelector('h3');
-            const linkEl = el.querySelector('a[href]');
-            const snippetEl = el.querySelector('div[data-sncf], div.VwiC3b, span.st');
-
-            if (titleEl && linkEl) {
-              const href = linkEl.getAttribute('href');
-              if (href && !href.startsWith('/search')) {
-                results.push({
-                  title: titleEl.textContent.trim(),
-                  url: href,
-                  snippet: snippetEl ? snippetEl.textContent.trim() : ''
-                });
-              }
+          const strategies = [
+            // Strategy 1: standard div.g
+            () => {
+              const results = [];
+              document.querySelectorAll('div.g').forEach(el => {
+                const titleEl = el.querySelector('h3');
+                const linkEl = el.querySelector('a[href]');
+                const snippetEl = el.querySelector('div[data-sncf], div.VwiC3b, span.st');
+                if (titleEl && linkEl) {
+                  const href = linkEl.getAttribute('href');
+                  if (href && !href.startsWith('/search')) {
+                    results.push({ title: titleEl.textContent.trim(), url: href, snippet: snippetEl ? snippetEl.textContent.trim() : '' });
+                  }
+                }
+              });
+              return results;
+            },
+            // Strategy 2: data-sokoban-container
+            () => {
+              const results = [];
+              document.querySelectorAll('div[data-sokoban-container]').forEach(el => {
+                const titleEl = el.querySelector('h3');
+                const linkEl = el.querySelector('a[href][data-ved]');
+                const snippetEl = el.querySelector('div[data-sncf], div.VwiC3b');
+                if (titleEl && linkEl) {
+                  const href = linkEl.getAttribute('href');
+                  if (href && !href.startsWith('/search')) {
+                    results.push({ title: titleEl.textContent.trim(), url: href, snippet: snippetEl ? snippetEl.textContent.trim() : '' });
+                  }
+                }
+              });
+              return results;
+            },
+            // Strategy 3: #rso direct children
+            () => {
+              const results = [];
+              document.querySelectorAll('#rso > div').forEach(el => {
+                const titleEl = el.querySelector('h3');
+                const linkEl = el.querySelector('a[href]');
+                const snippetEl = el.querySelector('div.VwiC3b, span.st');
+                if (titleEl && linkEl) {
+                  const href = linkEl.getAttribute('href');
+                  if (href && !href.startsWith('/search')) {
+                    results.push({ title: titleEl.textContent.trim(), url: href, snippet: snippetEl ? snippetEl.textContent.trim() : '' });
+                  }
+                }
+              });
+              return results;
             }
-          });
-          return results;
+          ];
+
+          for (const strategy of strategies) {
+            const results = strategy();
+            if (results.length > 0) return results;
+          }
+          return [];
         })()
       JS
 

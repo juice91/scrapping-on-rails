@@ -10,5 +10,8 @@ Rails.application.routes.draw do
   post "search/async",      to: "search#create_async"
   get  "search/result/:job_id", to: "search#show_result"
 
+  # Scraper health monitoring
+  get "health", to: "health#index"
+
   root "home#index"
 end

@@ -2,10 +2,13 @@
 
 require "mechanize"
 require "uri"
+require_relative "support/proxy_pool"
+require_relative "support/health_monitor"
+require_relative "support/selector_strategies"
 
 module Scraper
-  # Phase 1: Basic Google Search scraper using Mechanize + Nokogiri
-  # Fetches Google search results and parses title, URL, and snippet.
+  # Google Search scraper using Mechanize + Nokogiri.
+  # Supports proxy rotation, multiple selector fallbacks, and health monitoring.
   class GoogleSearch
     GOOGLE_SEARCH_URL = "https://www.google.com/search"
 
@@ -25,30 +28,58 @@ module Scraper
 
     attr_reader :query, :num_results, :lang
 
-    def initialize(query, num_results: 10, lang: "en")
+    def initialize(query, num_results: 10, lang: "en", proxy_pool: nil)
       @query = query
       @num_results = num_results
       @lang = lang
+      @proxy_pool = proxy_pool
     end
 
     def search
-      agent = build_agent
+      proxy_url = @proxy_pool&.next
+      agent = build_agent(proxy_url)
       page = fetch_page(agent)
-      parse_results(page)
+      result = parse_results(page)
+
+      # Report to health monitor
+      monitor.record_search(
+        query: query,
+        result_count: result[:result_count],
+        strategy: :mechanize
+      )
+      @proxy_pool&.report_success(proxy_url)
+
+      result
     rescue Mechanize::ResponseCodeError => e
-      { error: "HTTP #{e.response_code}: Google blocked the request", results: [] }
+      @proxy_pool&.report_failure(proxy_url)
+      error_result = { error: "HTTP #{e.response_code}: Google blocked the request", results: [] }
+      monitor.record_search(query: query, result_count: 0, error: error_result[:error], strategy: :mechanize)
+      error_result
     rescue StandardError => e
-      { error: e.message, results: [] }
+      @proxy_pool&.report_failure(proxy_url)
+      error_result = { error: e.message, results: [] }
+      monitor.record_search(query: query, result_count: 0, error: e.message, strategy: :mechanize)
+      error_result
     end
 
     private
 
-    def build_agent
+    def monitor
+      Support::HealthMonitor.instance
+    end
+
+    def build_agent(proxy_url = nil)
       agent = Mechanize.new
       agent.user_agent = USER_AGENTS.sample
       DEFAULT_HEADERS.each { |k, v| agent.request_headers[k] = v }
       agent.follow_meta_refresh = true
       agent.redirect_ok = true
+
+      if proxy_url
+        uri = URI.parse(proxy_url)
+        agent.set_proxy(uri.host, uri.port, uri.user, uri.password)
+      end
+
       agent
     end
 
@@ -64,31 +95,14 @@ module Scraper
     end
 
     def parse_results(page)
-      results = []
       doc = page.parser
-
-      # Google organic results are in div#search, each result in a div.g
-      doc.css("div.g").each do |result_div|
-        title_el = result_div.at_css("h3")
-        link_el = result_div.at_css("a[href]")
-        snippet_el = result_div.at_css("div[data-sncf], div.VwiC3b, span.st, div[style='-webkit-line-clamp:2']")
-
-        next unless title_el && link_el
-
-        href = link_el["href"]
-        next if href.nil? || href.empty? || href.start_with?("/search")
-
-        results << {
-          title: title_el.text.strip,
-          url: clean_url(href),
-          snippet: snippet_el&.text&.strip || ""
-        }
-      end
+      parsed = Support::SelectorStrategies.parse(doc)
 
       {
         query: query,
-        result_count: results.size,
-        results: results
+        result_count: parsed[:results].size,
+        strategy_used: parsed[:strategy_used],
+        results: parsed[:results]
       }
     end
 
